@@ -387,8 +387,14 @@ Server errors no longer match a legacy `rescue RuntimeError`; change those
 handlers to `rescue PG::Error` (or `StandardError` for a general handler).
 An earlier `rescue RuntimeError` will not intercept a later `rescue PG::Error`.
 Bare rescues still catch server errors. A lost connection raises
-`PG::ConnectionBad`; local validation failures retain their existing
-exceptions.
+`PG::ConnectionBad`, and unsupported client-streaming COPY commands drain
+through ReadyForQuery so the connection stays usable, raising
+`PG::FeatureNotSupported` (with an empty `PgErrorResult`) unless a real
+server error arrives instead (which raises its SQLSTATE class); local
+validation failures retain their existing exceptions. If the refusal itself
+can't be written, the connection is closed (`ready?` is false) and can't be
+reused: a server error that had already arrived still raises its SQLSTATE
+class, and `PG::ConnectionBad` is raised otherwise.
 
 This supplies shared SQLSTATE mapping, not a drop-in Rails adapter. Rails'
 cached-plan check can use `result_error_field` with SQLSTATE `0A000` and
@@ -409,6 +415,21 @@ SAVEPOINT`. FATAL and PANIC errors raise at once without waiting for
 ReadyForQuery; non-localized severity (`V`) decides, with `S` as the fallback.
 Once the connection is lost, `ready?` is false and later calls raise
 `PG::ConnectionBad` without writing.
+
+Unsupported client-streaming `COPY` commands (`COPY ... FROM STDIN` and
+`COPY ... TO STDOUT`) drain through ReadyForQuery and raise
+`PG::FeatureNotSupported` (with an empty `PgErrorResult`), unless a real
+server error arrives instead (which raises its SQLSTATE class). Because
+this client drains `COPY ... TO STDOUT` instead of requesting cancellation
+over a separate connection, the statement runs on the server and its output
+is discarded: raising the exception does not undo work that already ran,
+callers must not retry on the assumption that nothing ran, and normal
+transaction rules decide whether it commits (for example
+`COPY (INSERT ... RETURNING ...) TO STDOUT`, `INSERT ...; COPY t TO STDOUT`,
+`COPY t TO STDOUT; INSERT ...`, or `COPY t TO STDOUT; COMMIT`), while an
+open transaction stays `PG::PQTRANS_INTRANS` and can still be rolled back.
+`COPY ... FROM STDIN` is aborted by `CopyFail`, so an open transaction goes
+to `PG::PQTRANS_INERROR` (for example `BEGIN; COPY t FROM STDIN`).
 
 ## Auth: trust, cleartext, SCRAM-SHA-256
 
@@ -434,8 +455,8 @@ spin test    # wire, scram + client lanes also run under CRuby and must match
 ```
 
 The live lanes (`live_test`, `live_scram_test`, `live_extended_test`,
-`live_errors_test`, `live_overlap_test`, `live_cmd_tuples_test`,
-`live_conninfo_test`)
+`live_errors_test`, `live_copy_test`, `live_overlap_test`,
+`live_cmd_tuples_test`, `live_conninfo_test`)
 initdb throwaway instances on private ports and tear them down; they need
 `initdb`/`pg_ctl`/`postgres` on PATH (brew:
 `/opt/homebrew/opt/postgresql@17/bin`). Snapshots committed.
@@ -467,7 +488,10 @@ oracle: `gem install pg -- --with-pg-config=/opt/homebrew/opt/libpq/bin/pg_confi
   diagnostic results expose fields, not the full `PG::Result` API. Messages
   keep the client's existing format, and local errors remain untyped.
 - **MD5 auth**, **TLS/sslmode** (sp_net TLS = matz/spinel#1054),
-  **COPY** (`FROM STDIN` hangs), **LISTEN/NOTIFY**,
+  **client-streaming COPY** (`COPY ... FROM STDIN` and `COPY ... TO STDOUT`
+  are refused without breaking the session, raising
+  `PG::FeatureNotSupported` unless a real server error arrives instead;
+  server-side file `COPY` is not refused), **LISTEN/NOTIFY**,
   **portals/cursors**, **binary format results**, **connection
   pooling**.
 - Multi-statement `exec` strings: last result wins.

@@ -169,8 +169,9 @@ end
 
 class PgClientCore
   # `startup_params`: further StartupMessage pairs, flattened (see
-  # PgWire.startup).
-  def initialize(transport, user, database, password, scram_nonce, host = "", port = 0, startup_params = [])
+  # PgWire.startup). `copy_seed`: seeds the per-operation CopyFail marker;
+  # empty falls back to the SCRAM nonce.
+  def initialize(transport, user, database, password, scram_nonce, host = "", port = 0, startup_params = [], copy_seed = "")
     @t = transport
     @user = user
     @database = database
@@ -183,6 +184,12 @@ class PgClientCore
     @ready = false
     @status = PG::PQTRANS_UNKNOWN
     @lost = false
+    seed_src = copy_seed.to_s
+    if seed_src == ""
+      seed_src = scram_nonce.to_s
+    end
+    @copy_seed = PgSha256.digest(seed_src + ":copyfail-seed")
+    @copy_seq = 0
   end
 
   def inspect
@@ -281,9 +288,46 @@ class PgClientCore
     end
   end
 
+  # Write a COPY refusal frame (CopyFail or CopyDone). If the write fails after
+  # a server error was already read into @parser alongside CopyInResponse or
+  # CopyBothResponse, prefer a complete buffered terminal error (FATAL/PANIC),
+  # then a complete buffered real query error (ignoring a reply to our own
+  # CopyFail), before falling back to PG::ConnectionBad — always marking the
+  # connection lost and without reading more bytes.
+  def write_copy_refusal(data, marker = "")
+    if @lost
+      raise_connection_bad("pg: connection is closed")
+    end
+    if @t.write(data) < 0
+      err_body = buffered_copy_write_error(marker)
+      lost!
+      if err_body != ""
+        raise_error(err_body)
+      end
+      raise_connection_bad("pg: connection lost")
+    end
+  end
+
+  def buffered_copy_write_error(marker)
+    query_err = ""
+    while @parser.try_next
+      m = @parser.msg
+      if m.kind == "E"
+        if session_ending?(m.body)
+          return m.body
+        end
+        if query_err == "" && !copy_fail_error?(m.body, marker)
+          query_err = m.body
+        end
+      end
+    end
+    query_err
+  end
+
   def lost!
     @password = ""
     @nonce = ""
+    @copy_seed = ""
     @parser.clear!
     if !@lost
       @lost = true
@@ -298,6 +342,10 @@ class PgClientCore
     raise PG::ConnectionBad.new(message, PgErrorResult.new(""))
   end
 
+  def raise_feature_not_supported(message)
+    raise PG::FeatureNotSupported.new(message, PgErrorResult.new(""))
+  end
+
   def raise_error(body)
     PG.raise_server_error(body)
   end
@@ -310,6 +358,35 @@ class PgClientCore
       sev = PgDecode.error_field(body, "S")
     end
     sev == "FATAL" || sev == "PANIC"
+  end
+
+  # Per-operation CopyFail marker derived from a connection-local hashed seed
+  # (kept separate from the SCRAM nonce cleared after startup) and a monotonic
+  # counter so a trigger cannot spoof our CopyFail reply even when a peer omits
+  # the optional routine field ('R').
+  def next_copy_fail_marker
+    @copy_seq = @copy_seq + 1
+    raw = PgSha256.digest(@copy_seed + ":copyfail:" + @copy_seq.to_s)
+    "copyfail:" + PgBase64.encode(raw.byteslice(0, 9))
+  end
+
+  # True when an ErrorResponse is PostgreSQL's reply to our own CopyFail:
+  # SQLSTATE 57014 carrying our per-operation marker, and when the server
+  # supplies the source routine ('R'), emitted by CopyGetData.
+  def copy_fail_error?(body, marker)
+    if marker == ""
+      return false
+    end
+    code = PgDecode.error_field(body, "C")
+    if code != "57014"
+      return false
+    end
+    msg = PgDecode.error_field(body, "M")
+    if !msg.include?(marker)
+      return false
+    end
+    routine = PgDecode.error_field(body, "R")
+    routine == "" || routine == "CopyGetData"
   end
 
   def track_status(body)
@@ -392,7 +469,7 @@ class PgClientCore
   # result wins — enough for v0.1; ledgered).
   def exec(sql)
     write(PgWire.query(sql))
-    r = read_result
+    r = read_result(false)
     r
   end
 
@@ -405,7 +482,7 @@ class PgClientCore
     PgWire.append_bind(buf, "", "", params)
     buf << PgWire::PORTAL_TAIL
     write(buf)
-    r = read_result
+    r = read_result(true)
     r
   end
 
@@ -416,13 +493,13 @@ class PgClientCore
     PgWire.append_parse(buf, name.to_s, sql.to_s)
     buf << PgWire::SYNC_MSG
     write(buf)
-    r = read_result
+    r = read_result(true)
     r
   end
 
   def exec_prepared(name, params)
     write(portal_messages(name.to_s, params))
-    r = read_result
+    r = read_result(true)
     r
   end
 
@@ -430,7 +507,7 @@ class PgClientCore
   # effect as DEALLOCATE).
   def close_prepared(name)
     write(PgWire.close("S", name.to_s) + PgWire::SYNC_MSG)
-    r = read_result
+    r = read_result(true)
     r
   end
 
@@ -451,7 +528,24 @@ class PgClientCore
   # One result, read through ReadyForQuery. An ErrorResponse raises only
   # once ReadyForQuery is in, so the next call starts on a message
   # boundary; one that ends the session raises at once.
-  def read_result
+  #
+  # COPY sub-protocols are refused without breaking the session:
+  # - CopyInResponse ('G'): send CopyFail; on extended queries also send
+  #   Sync + Close("P", "") + Sync and drain through the Close reply
+  #   (CloseComplete '3' or an ErrorResponse after the first ReadyForQuery)
+  #   and its ReadyForQuery. PostgreSQL ignores the pipelined Sync during
+  #   copy-in (needing a recovery Sync after CopyFail), yet an early
+  #   failure such as COPY FREEZE or a BEFORE INSERT statement trigger
+  #   fails before consuming that Sync (emitting two ReadyForQuery frames).
+  #   Waiting for the recovery Close reply aligns both paths unambiguously.
+  # - CopyOutResponse ('H'): discard CopyData ('d') through CopyDone ('c').
+  # - CopyBothResponse ('W'): send CopyDone ('c') — walsender treats
+  #   CopyFail as FATAL 08P01 — and discard CopyData through CopyDone.
+  # Any real server error (other than PostgreSQL's 57014 reply carrying our
+  # per-operation CopyFail marker) is raised with its SQLSTATE class rather
+  # than masked; if recovery Close errors and is the only real server error,
+  # that error is raised after draining its ReadyForQuery.
+  def read_result(extended = false)
     fields = EMPTY_STRS
     types = EMPTY_INTS
     values = EMPTY_STRS
@@ -460,6 +554,12 @@ class PgClientCore
     row_count = 0
     tag = ""
     err_body = ""
+    close_err_body = ""
+    copy_err = ""
+    copy_fail_marker = ""
+    # Extended COPY-IN recovery Close tracking:
+    # 0 = inactive, 1 = waiting for first Z after G, 2 = waiting for Close reply ('3' or 'E').
+    close_state = 0
     failed = false
     complete = false
     while true
@@ -509,23 +609,74 @@ class PgClientCore
         complete = true
       elsif m.kind == "I"
         complete = true
+      elsif m.kind == "G"
+        if copy_err == ""
+          copy_err = "pg: COPY FROM STDIN is not supported"
+        end
+        marker = next_copy_fail_marker
+        reply = PgWire.copy_fail("COPY FROM STDIN is not supported [" + marker + "]")
+        if extended
+          reply = reply + PgWire.sync + PgWire.close("P", "") + PgWire.sync
+        end
+        write_copy_refusal(reply, marker)
+        copy_fail_marker = marker
+        if extended
+          close_state = 1
+        end
+      elsif m.kind == "3"
+        if close_state == 2
+          close_state = 0
+        end
+      elsif m.kind == "H"
+        if copy_err == ""
+          copy_err = "pg: COPY TO STDOUT is not supported: the statement ran on the server and its output was discarded"
+        end
+      elsif m.kind == "W"
+        if copy_err == ""
+          copy_err = "pg: COPY BOTH is not supported"
+        end
+        write_copy_refusal(PgWire.copy_done)
+      elsif m.kind == "d" || m.kind == "c"
+        # CopyData / CopyDone: discard while draining an unsupported COPY.
       elsif m.kind == "E"
-        err_body = m.body
-        failed = true
         if session_ending?(m.body)
           lost!
           raise_error(m.body)
         end
+        if close_state == 2
+          # ErrorResponse answering our recovery Close; retain it separately
+          # from the CopyFail/query error and finish at ReadyForQuery.
+          close_err_body = m.body
+          close_state = 0
+        else
+          err_body = m.body
+          failed = true
+        end
       elsif m.kind == "Z"
         track_status(m.body)
-        if failed
-          raise_error(err_body)
+        if close_state == 1
+          close_state = 2
+        elsif close_state == 0
+          if failed
+            if !copy_fail_error?(err_body, copy_fail_marker)
+              raise_error(err_body)
+            end
+          end
+          if close_err_body != ""
+            raise_error(close_err_body)
+          end
+          if copy_err != ""
+            raise_feature_not_supported(copy_err)
+          end
+          if failed
+            raise_error(err_body)
+          end
+          return PgResult.new(fields, values, nulls, tag, types, row_count)
         end
-        return PgResult.new(fields, values, nulls, tag, types, row_count)
       end
       # "N" notices / "S" parameter changes / "A" notifications: ignored.
-      # So are replies with no result data: "1" ParseComplete, "2" BindComplete, "3"
-      # CloseComplete, "n" NoData.
+      # So are replies with no result data: "1" ParseComplete, "2" BindComplete,
+      # "n" NoData (and "3" CloseComplete when not awaiting a COPY sync sentinel).
     end
   end
 end

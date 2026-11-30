@@ -60,7 +60,8 @@ module PG
   # host and port are for inspect.
   def self.open_client(t, user, database, password, startup_params, host, port)
     nonce = PgRand.sp_crypto_random_b64url(18)
-    c = PgClientCore.new(t, user, database, password, nonce, host, port, startup_params)
+    copy_seed = PgRand.sp_crypto_random_b64url(18)
+    c = PgClientCore.new(t, user, database, password, nonce, host, port, startup_params, copy_seed)
     c.connect!
     c
   end
