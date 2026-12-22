@@ -313,8 +313,9 @@ fatal_pw = redact_msg("E", "SFATAL" + NUL + "VFATAL" + NUL + "C28P01" + NUL +
 dt_fail = DrainingTransport.new([
   redact_msg("R", PgWire.be32(10) + "SCRAM-SHA-256" + NUL + NUL),
   redact_msg("R", PgWire.be32(11) + SERVER_FIRST) +
-    redact_msg("K", PgWire.be32(101) + CANCEL_KEY) +
-    fatal_pw
+    fatal_pw +
+    # a K before AuthenticationOk is refused, so it sits unread after the FATAL
+    redact_msg("K", PgWire.be32(101) + CANCEL_KEY)
 ])
 mc_fail = PgClientCore.new(dt_fail, "alice", "appdb", PW_MARKER, NONCE_MARKER, "127.0.0.1", 5432)
 failed_clean = false

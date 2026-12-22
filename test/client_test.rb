@@ -178,6 +178,62 @@ puts "scram_ok_init " + early_ok_raises([
   auth_ok + ready_idle
 ]).to_s
 
+# --- only R, E and v before AuthenticationOk ---------------------------------
+# libpq 18 (fe-connect.c, CONNECTION_AWAITING_RESPONSE) refuses any other
+# message type there; pg 1.6.3 through 1.7.1 raise PG::ConnectionBad ending
+# "expected authentication request from server, but received S".
+
+def pre_auth_refused(script, kind)
+  t = ScriptedTransport.new(script)
+  c = PgClientCore.new(t, "user", "db", "pencil", "rOprNGfwEbeRWgbNEkqO")
+  raised = false
+  begin
+    c.connect!
+  rescue PG::ConnectionBad => e
+    raised = e.message == "pg: expected authentication request from server, but received " + kind
+  end
+  ok = raised && !c.ready? && c.parameter_status("TimeZone").nil?
+  raise "pre-auth " + kind + " accepted" unless ok
+  ok
+end
+
+puts "preauth_S    " + pre_auth_refused([
+  bmsg("S", "TimeZone" + Z + "Fake" + Z) +
+  bmsg("S", "server_version" + Z + "99.0" + Z) +
+  auth_ok +
+  bmsg("S", "application_name" + Z + "web" + Z) +
+  ready_idle
+], "S").to_s
+puts "preauth_K    " + pre_auth_refused([
+  bmsg("K", PgWire.be32(1234) + PgWire.be32(5678)) + auth_ok + ready_idle
+], "K").to_s
+puts "preauth_N    " + pre_auth_refused([
+  bmsg("N", "SNOTICE" + Z + "C00000" + Z + "Mhi" + Z + Z) + auth_ok + ready_idle
+], "N").to_s
+puts "preauth_Z    " + pre_auth_refused([ready_idle], "Z").to_s
+# Z after AuthenticationSASL, before the server signature
+puts "preauth_sasl " + pre_auth_refused([
+  bmsg("R", PgWire.be32(10) + "SCRAM-SHA-256" + Z + Z),
+  ready_idle
+], "Z").to_s
+puts "preauth_clr  " + pre_auth_refused([
+  bmsg("R", PgWire.be32(3)),
+  bmsg("S", "TimeZone" + Z + "Fake" + Z) + auth_ok + ready_idle
+], "S").to_s
+
+script = [
+  auth_ok +
+  bmsg("N", "SNOTICE" + Z + "C00000" + Z + "Mhi" + Z + Z) +
+  bmsg("S", "application_name" + Z + "web" + Z) +
+  bmsg("K", PgWire.be32(1234) + PgWire.be32(5678)) +
+  ready_idle
+]
+c = PgClientCore.new(ScriptedTransport.new(script), "user", "db", "", "nonce")
+c.connect!
+ok = c.ready? && c.parameter_status("application_name") == "web"
+raise "failed: postauth_ok" unless ok
+puts "postauth_ok  " + ok.to_s
+
 # --- unsupported auth ---------------------------------------------------------
 
 script = [bmsg("R", PgWire.be32(5) + "salt")]
@@ -662,15 +718,26 @@ cut.connect!
 cut.exec("SET TimeZone = 'UTC'")
 check("ps_truncated ", cut.parameter_status("server_version") == "17.0" && cut.server_version == 170000 && cut.parameter_status("TimeZone").nil?)
 
-# Reports sent before AuthenticationOk are not kept; those after it are.
+# ParameterStatus before AuthenticationOk fails connect! and is not kept.
 script = [
   bmsg("S", "TimeZone" + Z + "Fake" + Z) + bmsg("S", "server_version" + Z + "99.0" + Z) +
   bmsg("R", PgWire.be32(3)),
   auth_ok + bmsg("S", "application_name" + Z + "app" + Z) + ready_idle
 ]
 early = PgClientCore.new(ScriptedTransport.new(script), "u", "d", "pw", "n")
+refused = false
+begin
+  early.connect!
+rescue PG::ConnectionBad
+  refused = true
+end
+check("ps_pre_auth  ", refused && !early.ready? && early.parameter_status("TimeZone").nil? && sv_of(early) == "ConnectionBad: pg: connection is closed")
+script = [
+  bmsg("R", PgWire.be32(3)),
+  auth_ok + bmsg("S", "application_name" + Z + "app" + Z) + ready_idle
+]
+early = PgClientCore.new(ScriptedTransport.new(script), "u", "d", "pw", "n")
 early.connect!
-check("ps_pre_auth  ", early.parameter_status("TimeZone").nil? && sv_of(early) == SV_UNKNOWN)
 check("ps_post_auth ", early.parameter_status("application_name") == "app")
 priv = false
 begin
