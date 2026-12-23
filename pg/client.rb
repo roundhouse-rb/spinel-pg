@@ -524,16 +524,18 @@ class PgClientCore
           end
         elsif m.kind == "E"
           raise_error(m.body)
+        elsif !authed && m.kind != "v"
+          # libpq 18 accepts only R, E and v (NegotiateProtocolVersion,
+          # ignored) before AuthenticationOk
+          raise_connection_bad("pg: expected authentication request from server, but received " + m.kind)
         elsif m.kind == "S"
-          if authed
-            save_parameter_status(m.body)
-          end
+          save_parameter_status(m.body)
         elsif m.kind == "Z"
           track_status(m.body)
           @ready = true
           break
         end
-        # "K" BackendKeyData / "N" notices: ignored
+        # after AuthenticationOk: "K" BackendKeyData / "N" notices ignored
       end
       0
     ensure

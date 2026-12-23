@@ -56,6 +56,7 @@ Updated 2026-12-16, with main at [`b6703be5`](https://github.com/roundhouse-rb/s
 | Connection strings: `postgres://` URIs and `key=value`, read as libpq 18 reads them | Shipped | [#24](https://github.com/roundhouse-rb/spinel-pg/pull/24) |
 | `PG.connect` with a URI, conninfo string, Hash or keywords | Shipped | [#26](https://github.com/roundhouse-rb/spinel-pg/pull/26) |
 | Refuse `AuthenticationOk` inside a SCRAM exchange | Shipped | [#29](https://github.com/roundhouse-rb/spinel-pg/pull/29) |
+| Refuse any message but an authentication request, an error or `NegotiateProtocolVersion` before `AuthenticationOk`, as libpq does | In review | [#38](https://github.com/roundhouse-rb/spinel-pg/pull/38) |
 | Stricter SCRAM: refuse what libpq refuses | Next | [Current exchange](pg/scram.rb) |
 | TLS: `sslmode` up to `verify-full`, `sslrootcert`, SNI, hostname checks | Next | [Current limits](#connection-strings) |
 | TLS extras: channel binding, client certificates, direct negotiation | Planned | [Current limits](#connection-strings) |
@@ -216,7 +217,8 @@ conn.parameter_status("TimeZone")   # => "UTC" (nil if not cached)
 `parameter_status` reads the latest value reported after authentication.
 The cache holds `server_version` and up to 128 other names. You can still
 read it after `close`, when the `server_version` method raises
-`PG::ConnectionBad`. The client ignores reports before `AuthenticationOk`
+`PG::ConnectionBad`. A report before `AuthenticationOk` fails the
+connection with `PG::ConnectionBad`, as in libpq
 ([#32](https://github.com/roundhouse-rb/spinel-pg/issues/32)).
 
 A host that starts with `/` is the directory of the server's unix socket,
