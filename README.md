@@ -32,9 +32,7 @@ See [Usage](#usage) for queries and results on main.
 
 ## Progress
 
-**Toward production: 19 shipped, 0 in review, 4 next, 9 planned, 2 not planned.**
-
-Updated 2026-12-16, with main at [`b6703be5`](https://github.com/roundhouse-rb/spinel-pg/commit/b6703be5a9037379714cc2ed6076a1ca5abb9502). If your PR changes a row, update it here too.
+Updated 2026-12-16, with main at [`b6703be5`](https://github.com/roundhouse-rb/spinel-pg/commit/b6703be5a9037379714cc2ed6076a1ca5abb9502). If your PR changes a row's status, update the row.
 
 - **Shipped** means merged to main. Roundhouse still pins the last tag, [v0.2.0](https://github.com/roundhouse-rb/spinel-pg/tree/v0.2.0) (Oct 17), in the Spinel apps it generates for PostgreSQL.
 - **Since v0.2.0**
