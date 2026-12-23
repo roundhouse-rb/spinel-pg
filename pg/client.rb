@@ -482,6 +482,7 @@ class PgClientCore
   # implemented (ledgered; modern servers default to SCRAM).
   def connect!
     @ready = false
+    sasl_started = false
     sasl_open = false
     authed = false
     scram = PgScram.new("", @password, @nonce)
@@ -490,6 +491,9 @@ class PgClientCore
       while true
         m = read_msg
         if m.kind == "R"
+          if authed
+            raise_connection_bad("pg: unexpected response from server; first received character was \"R\"")
+          end
           code = PgDecode.auth_code(m.body)
           if code == 0
             # authenticated; fall through to parameter/ready messages
@@ -500,23 +504,43 @@ class PgClientCore
           elsif code == 3
             write(PgWire.cleartext_password(@password))
           elsif code == 10
+            if sasl_started
+              raise_connection_bad("pg: duplicate SASL authentication request")
+            end
+            scram_offered = false
             mechs = PgDecode.sasl_mechanisms(m.body)
-            if !mechs.include?("SCRAM-SHA-256")
-              raise_connection_bad("pg: server offers no supported SASL mechanism (" + mechs + ")")
+            i = 0
+            while i < mechs.length
+              # we have no TLS, so no channel binding
+              if mechs[i] == "SCRAM-SHA-256-PLUS"
+                raise_connection_bad("pg: server offered SCRAM-SHA-256-PLUS authentication over a non-SSL connection")
+              end
+              if mechs[i] == "SCRAM-SHA-256"
+                scram_offered = true
+              end
+              i += 1
+            end
+            if !scram_offered
+              raise_connection_bad("pg: none of the server's SASL authentication mechanisms are supported")
             end
             write(PgWire.sasl_initial("SCRAM-SHA-256", scram.client_first))
+            sasl_started = true
             sasl_open = true
-          elsif code == 11
-            final = scram.client_final(PgDecode.sasl_data(m.body))
-            if final.bytesize == 0
+          elsif code == 11 || code == 12
+            if !sasl_started
+              raise_connection_bad("pg: fe_sendauth: invalid authentication request from server: AUTH_REQ_SASL_CONT without AUTH_REQ_SASL")
+            end
+            out = scram.exchange(PgDecode.sasl_data(m.body), code == 12)
+            if scram.error.bytesize > 0
               raise_connection_bad("pg: " + scram.error)
             end
-            write(PgWire.sasl_response(final))
-          elsif code == 12
-            if !scram.verify_server_final(PgDecode.sasl_data(m.body))
-              raise_connection_bad("pg: server signature verification failed")
+            if code == 12 && !scram.done?
+              raise_connection_bad("pg: AuthenticationSASLFinal received from server, but SASL authentication was not completed")
             end
-            sasl_open = false
+            if out.bytesize > 0
+              write(PgWire.sasl_response(out))
+            end
+            sasl_open = !scram.done?
           elsif code == 5
             raise_connection_bad("pg: md5 auth not supported (configure scram-sha-256 or password)")
           else
@@ -529,6 +553,9 @@ class PgClientCore
             save_parameter_status(m.body)
           end
         elsif m.kind == "Z"
+          if sasl_open || (sasl_started && !authed)
+            raise_connection_bad("pg: expected authentication request from server, but received Z")
+          end
           track_status(m.body)
           @ready = true
           break

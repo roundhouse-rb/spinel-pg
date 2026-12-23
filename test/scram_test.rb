@@ -62,6 +62,12 @@ ok = rt.bytesize == 6
 ok = ok && rt.getbyte(0) == 0
 ok = ok && rt.getbyte(3) == 255
 puts "b64_bin_rt   " + ok.to_s
+# as libpq's pg_b64_decode: refused input decodes to ""
+puts "b64_bad_char " + (PgBase64.decode("YW5*") == "").to_s
+puts "b64_no_pad   " + (PgBase64.decode("YW5") == "").to_s
+puts "b64_space    " + (PgBase64.decode("YW55 ") == "").to_s
+puts "b64_eq_early " + (PgBase64.decode("Y===") == "").to_s
+puts "b64_after_eq " + (PgBase64.decode("YW==YW55") == "a" + "a").to_s
 
 # --- SCRAM-SHA-256 (RFC 7677 full exchange) ----------------------------------
 
@@ -91,3 +97,9 @@ puts "scram_repeat " + (again == "" && sc.error.include?("nonce")).to_s
 sc = PgScram.new("", "pw", "abc")
 bad = sc.client_final("garbage")
 puts "scram_malformed " + (bad == "" && sc.error.include?("malformed")).to_s
+
+# a server-first sent as AuthenticationSASLFinal is read but not
+# answered: at this iteration count, deriving the keys would take minutes
+sc = PgScram.new("", "pencil", "abc")
+out = sc.exchange("r=abcsrv,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=2147483647", true)
+puts "scram_final_first " + (out == "" && sc.error == "" && !sc.done?).to_s
