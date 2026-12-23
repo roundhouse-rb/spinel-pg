@@ -212,26 +212,60 @@ module PgBase64
     -1
   end
 
+  # As libpq's pg_b64_decode, which SCRAM uses: "" for whitespace, a
+  # character outside the alphabet, a misplaced "=" or a length that is
+  # not a multiple of 4.
   def self.decode(s)
     bytes = []
-    acc = 0
-    nbits = 0
+    if !decode_into(s, bytes)
+      return ""
+    end
+    bytes.pack("C*")
+  end
+
+  # Appends the decoded bytes to out; false where decode gives "". A
+  # character after "=" still decodes, to one byte per group, as in libpq.
+  def self.decode_into(s, out)
+    buf = 0
+    pos = 0
+    pad = 0
     i = 0
     n = s.bytesize
     while i < n
-      v = decval(s.getbyte(i))
-      if v >= 0
-        acc = (acc << 6) | v
-        nbits = nbits + 6
-        if nbits >= 8
-          nbits = nbits - 8
-          bytes.push((acc >> nbits) & 0xff)
-          acc = acc & ((1 << nbits) - 1)
+      c = s.getbyte(i)
+      i = i + 1
+      if c == 61
+        if pad == 0
+          if pos == 2
+            pad = 1
+          elsif pos == 3
+            pad = 2
+          else
+            return false
+          end
+        end
+        b = 0
+      else
+        b = decval(c)
+        if b < 0
+          return false
         end
       end
-      i = i + 1
+      buf = (buf << 6) + b
+      pos = pos + 1
+      if pos == 4
+        out.push((buf >> 16) & 255)
+        if pad == 0 || pad > 1
+          out.push((buf >> 8) & 255)
+        end
+        if pad == 0 || pad > 2
+          out.push(buf & 255)
+        end
+        buf = 0
+        pos = 0
+      end
     end
-    bytes.pack("C*")
+    pos == 0
   end
 end
 
@@ -246,8 +280,11 @@ class PgScram
     @password = password
     @cnonce = client_nonce
     @client_first_bare = "n=" + username + ",r=" + client_nonce
-    @server_signature_b64 = ""
+    @server_signature = ""
     @error = ""
+    @state = 0
+    @done = false
+    @pos = 0
   end
 
   def inspect
@@ -262,7 +299,7 @@ class PgScram
     @password = ""
     @cnonce = ""
     @client_first_bare = ""
-    @server_signature_b64 = ""
+    @server_signature = ""
     nil
   end
 
@@ -270,33 +307,77 @@ class PgScram
     @error
   end
 
+  # True once a server-final has proved the server knows the password.
+  def done?
+    @done
+  end
+
   def client_first
     "n,," + @client_first_bare
   end
 
+  # One AuthenticationSASLContinue or AuthenticationSASLFinal payload,
+  # read by the exchange's state as libpq's pg_fe_scram_exchange reads
+  # it. Returns the client-final message for a server-first, else "";
+  # error() is set when the exchange fails. final is true for
+  # AuthenticationSASLFinal.
+  def exchange(input, final)
+    if input.bytesize == 0
+      @error = "malformed SCRAM message (empty message)"
+    elsif PgScram.has_nul?(input)
+      @error = "malformed SCRAM message (length mismatch)"
+    elsif @state == 0
+      return client_final(input, final)
+    elsif @state == 1
+      verify_server_final(input)
+    else
+      @error = "invalid SCRAM exchange state"
+    end
+    ""
+  end
+
   # server-first: "r=<nonce>,s=<b64 salt>,i=<iterations>" -> client-final.
-  # Returns "" and sets error() on a malformed challenge.
-  def client_final(server_first)
+  # Returns "" and sets error() on a challenge libpq refuses, or on an
+  # empty salt, which libpq takes. A server-first sent as the final
+  # message is read but not answered, so it costs no key derivation.
+  def client_final(server_first, final = false)
+    @state = 1
+    @pos = 0
     begin
-      snonce = PgScram.attr_of(server_first, "r")
-      salt_b64 = PgScram.attr_of(server_first, "s")
-      iters_s = PgScram.attr_of(server_first, "i")
-      if snonce.bytesize == 0 || salt_b64.bytesize == 0 || iters_s.bytesize == 0
-        @error = "scram: malformed server-first"
-        @server_signature_b64 = ""
+      snonce = read_attr(server_first, "r")
+      if @error.bytesize > 0
         return ""
       end
       # client_final clears the client nonce once it has run; an empty one means a repeated
       # SASLContinue, and an empty prefix would match any server nonce.
-      if @cnonce.bytesize == 0 || snonce.byteslice(0, @cnonce.bytesize) != @cnonce
-        @error = "scram: server nonce does not extend client nonce"
-        @server_signature_b64 = ""
+      if @cnonce.bytesize == 0 || snonce.bytesize < @cnonce.bytesize || snonce.byteslice(0, @cnonce.bytesize) != @cnonce
+        @error = "invalid SCRAM response (nonce mismatch)"
         return ""
       end
-      salt = PgBase64.decode(salt_b64)
-      iters = iters_s.to_i
+      salt_b64 = read_attr(server_first, "s")
+      if @error.bytesize > 0
+        return ""
+      end
+      salt_bytes = []
+      if salt_b64.bytesize == 0 || !PgBase64.decode_into(salt_b64, salt_bytes)
+        @error = "malformed SCRAM message (invalid salt)"
+        return ""
+      end
+      iters_s = read_attr(server_first, "i")
+      if @error.bytesize > 0
+        return ""
+      end
+      iters = PgScram.iterations_of(iters_s)
+      if iters < 1
+        @error = "malformed SCRAM message (invalid iteration count)"
+        return ""
+      end
+      # libpq ignores what follows i=
+      if final
+        return ""
+      end
 
-      salted = PgSha256.pbkdf2(@password, salt, iters)
+      salted = PgSha256.pbkdf2(@password, salt_bytes.pack("C*"), iters)
       client_key = PgSha256.hmac(salted, "Client Key")
       stored_key = PgSha256.digest(client_key)
       without_proof = "c=biws,r=" + snonce
@@ -309,7 +390,7 @@ class PgScram
         i = i + 1
       end
       server_key = PgSha256.hmac(salted, "Server Key")
-      @server_signature_b64 = PgBase64.encode(PgSha256.hmac(server_key, auth_message))
+      @server_signature = PgSha256.hmac(server_key, auth_message)
       without_proof + ",p=" + PgBase64.encode(proof.pack("C*"))
     ensure
       @password = ""
@@ -318,16 +399,111 @@ class PgScram
     end
   end
 
-  # server-final: "v=<b64 ServerSignature>" — true iff the server knew
-  # the password too.
+  # server-final: "v=<b64 ServerSignature>", or "e=<error>" — true iff
+  # the server knew the password too. Sets error() otherwise.
   def verify_server_final(server_final)
-    expected = @server_signature_b64
+    expected = @server_signature
+    @state = 2
+    @pos = 0
     clear!
-    if expected.bytesize == 0
+    if server_final.bytesize > 0 && server_final.getbyte(0) == 101
+      reason = read_attr(server_final, "e")
+      if @error.bytesize == 0
+        @error = "error received from server in SCRAM exchange: " + reason
+      end
       return false
     end
-    v = PgScram.attr_of(server_final, "v")
-    v.bytesize > 0 && v == expected
+    v = read_attr(server_final, "v")
+    if @error.bytesize > 0
+      return false
+    end
+    # libpq ignores what follows v=
+    sig = []
+    if !PgBase64.decode_into(v, sig) || sig.length != 32
+      @error = "malformed SCRAM message (invalid server signature)"
+      return false
+    end
+    if !PgScram.bytes_equal?(sig, expected)
+      @error = "incorrect server signature"
+      return false
+    end
+    @done = true
+    true
+  end
+
+  # libpq's read_attr_value: at @pos, name, "=", then the value up to the
+  # next "," or the end; @pos moves past the ",". Sets error() if name or
+  # "=" is missing.
+  def read_attr(s, name)
+    n = s.bytesize
+    if @pos >= n || s.getbyte(@pos) != name.getbyte(0)
+      @error = "malformed SCRAM message (attribute \"" + name + "\" expected)"
+      return ""
+    end
+    if @pos + 1 >= n || s.getbyte(@pos + 1) != 61
+      @error = "malformed SCRAM message (expected character \"=\" for attribute \"" + name + "\")"
+      return ""
+    end
+    start = @pos + 2
+    stop = start
+    while stop < n && s.getbyte(stop) != 44
+      stop = stop + 1
+    end
+    @pos = stop < n ? stop + 1 : stop
+    s.byteslice(start, stop - start)
+  end
+  private :read_attr
+
+  # The iteration count as libpq's strtol reads it (leading whitespace and
+  # a sign allowed, nothing after the digits), or 0 when libpq refuses it
+  # or it passes INT_MAX.
+  def self.iterations_of(s)
+    n = s.bytesize
+    i = 0
+    while i < n && (s.getbyte(i) == 32 || (s.getbyte(i) >= 9 && s.getbyte(i) <= 13))
+      i = i + 1
+    end
+    negative = false
+    if i < n && (s.getbyte(i) == 43 || s.getbyte(i) == 45)
+      negative = s.getbyte(i) == 45
+      i = i + 1
+    end
+    start = i
+    v = 0
+    while i < n && s.getbyte(i) >= 48 && s.getbyte(i) <= 57
+      if v <= 2147483647
+        v = v * 10 + (s.getbyte(i) - 48)
+      end
+      i = i + 1
+    end
+    if i == start || i != n || negative || v > 2147483647
+      return 0
+    end
+    v
+  end
+
+  def self.has_nul?(s)
+    i = 0
+    while i < s.bytesize
+      if s.getbyte(i) == 0
+        return true
+      end
+      i = i + 1
+    end
+    false
+  end
+
+  def self.bytes_equal?(bytes, s)
+    if bytes.length != s.bytesize
+      return false
+    end
+    diff = 0
+    i = 0
+    while i < bytes.length
+      diff = diff | (bytes[i] ^ s.getbyte(i))
+      i = i + 1
+    end
+    diff == 0
   end
 
   # "k=v,k2=v2" attribute extraction.

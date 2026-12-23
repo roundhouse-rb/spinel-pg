@@ -275,7 +275,7 @@ ok = false
 begin
   c.connect!
 rescue PG::ConnectionBad => e
-  ok = !e.is_a?(RuntimeError) && e.message.include?("PLAIN") && e.result.error_field(PG::PG_DIAG_SQLSTATE).nil?
+  ok = !e.is_a?(RuntimeError) && e.message == "pg: none of the server's SASL authentication mechanisms are supported" && e.result.error_field(PG::PG_DIAG_SQLSTATE).nil?
 end
 state_check("startup_unsupported_sasl", ok && state_closed_after_failure?(c, t))
 

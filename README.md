@@ -56,7 +56,7 @@ Updated 2026-12-16, with main at [`b6703be5`](https://github.com/roundhouse-rb/s
 | Connection strings: `postgres://` URIs and `key=value`, read as libpq 18 reads them | Shipped | [#24](https://github.com/roundhouse-rb/spinel-pg/pull/24) |
 | `PG.connect` with a URI, conninfo string, Hash or keywords | Shipped | [#26](https://github.com/roundhouse-rb/spinel-pg/pull/26) |
 | Refuse `AuthenticationOk` inside a SCRAM exchange | Shipped | [#29](https://github.com/roundhouse-rb/spinel-pg/pull/29) |
-| Stricter SCRAM: refuse what libpq refuses | Next | [Current exchange](pg/scram.rb) |
+| Stricter SCRAM: refuse what libpq refuses | In review | [#39](https://github.com/roundhouse-rb/spinel-pg/pull/39) |
 | TLS: `sslmode` up to `verify-full`, `sslrootcert`, SNI, hostname checks | Next | [Current limits](#connection-strings) |
 | TLS extras: channel binding, client certificates, direct negotiation | Planned | [Current limits](#connection-strings) |
 | Connect timeout and TCP keepalives | Planned | [Current limits](#connection-strings) |
@@ -472,6 +472,16 @@ The tests on both runtimes use published vectors (FIPS 180-4, RFC 4231
 and the full RFC 7677 SCRAM exchange). The live test starts PostgreSQL
 with `--auth=scram-sha-256` and checks both a good and a bad password.
 
+The client refuses the SCRAM messages libpq 18 refuses, with libpq's
+messages: attributes out of order, a nonce that does not extend the
+client's, a salt or signature that is not valid base64, an iteration
+count below 1, a server signature that does not match, messages out of
+order, ReadyForQuery before AuthenticationOk, an authentication
+request after AuthenticationOk, a mechanism list without a
+`SCRAM-SHA-256` entry, and `SCRAM-SHA-256-PLUS`, which needs TLS. It
+also refuses an empty salt and an iteration count past 2147483647,
+which libpq takes.
+
 The client doesn't implement MD5 auth. PostgreSQL has defaulted to
 [SCRAM for new passwords](https://www.postgresql.org/docs/14/release-14.html) since 14.
 
@@ -506,6 +516,11 @@ repeat a helper on the same database.
 itself through the pg gem. The shared cases in
 `test/support/conninfo_live_cases.rb` print the same lines through the
 pg gem and spinel-pg. `live_conninfo_test` adds spinel-pg-only cases.
+
+`ruby test/support/scram_oracle.rb` plays the SCRAM exchanges in
+`test/support/scram_cases.rb` to libpq through the pg gem, from a fake
+server on a localhost port. `scram_exchange_test` plays them to
+spinel-pg.
 
 The structured-error cases in `test/support/error_cases.rb` also run through
 the pg gem: require that file and call `run_live_errors(connection, true)`

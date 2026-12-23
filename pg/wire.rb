@@ -529,21 +529,19 @@ module PgDecode
     PgWire.read32(body, 0)
   end
 
-  # 'R' code 10: NUL-separated mechanism list. Returns as one string
-  # joined with "," (flat and typed; callers just look for a substring).
+  # 'R' code 10: the mechanism names, each NUL-terminated, up to the
+  # first empty one, as libpq reads them.
   def self.sasl_mechanisms(body)
-    out = ""
+    out = []
     i = 4
     n = body.bytesize
     start = i
     while i < n
       if body.getbyte(i) == 0
-        if i > start
-          if out.bytesize > 0
-            out = out + ","
-          end
-          out = out + body.byteslice(start, i - start)
+        if i == start
+          return out
         end
+        out.push(body.byteslice(start, i - start))
         start = i + 1
       end
       i = i + 1
